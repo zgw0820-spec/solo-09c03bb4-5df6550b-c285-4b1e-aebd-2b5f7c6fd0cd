@@ -124,6 +124,57 @@
         <div class="summary-strip" id="summaryStrip"></div>
       </div>
 
+      <div class="card review-card">
+        <h2>🔎 掉线复盘（按实际供电记录切分离线告警）</h2>
+        <p class="hint">选端口并填写<b>过去一次离线告警</b>的起止时刻与设备<b>启动宽限秒数</b>。
+          系统按供电变化台账把告警时段切成三类：
+          <span class="tag tag-cut">断电或启动等待</span>
+          <span class="tag tag-on">稳定供电仍离线</span>
+          <span class="tag tag-noev">缺证</span>，
+          辅助判断何时可以转查网络或设备。复盘只读，演练照常进行，每次复盘都基于同一时点的留存记录。</p>
+        <div class="form-grid review-form">
+          <label class="field field-wide">
+            <span class="field-label">复盘端口</span>
+            <select id="reviewPort"></select>
+          </label>
+          <label class="field">
+            <span class="field-label">告警开始时刻</span>
+            <input id="reviewStart" type="text" inputmode="numeric" placeholder="YYYY-MM-DD HH:MM:SS 或 Unix 秒">
+          </label>
+          <label class="field">
+            <span class="field-label">告警结束时刻</span>
+            <input id="reviewEnd" type="text" inputmode="numeric" placeholder="YYYY-MM-DD HH:MM:SS 或 Unix 秒">
+          </label>
+          <label class="field">
+            <span class="field-label">启动宽限秒数（复电后留给出设备启动）</span>
+            <input id="reviewGrace" type="number" min="0" max="3600" step="1" value="60">
+          </label>
+          <div class="field review-quick">
+            <span class="field-label">快捷填充</span>
+            <div class="chips" id="reviewChips">
+              <button type="button" class="chip" data-rq="recent">取该端口最近一次断电窗口</button>
+              <button type="button" class="chip" data-rq="now5">结束=现在 · 窗口 5 分钟</button>
+              <button type="button" class="chip" data-rq="now30">结束=现在 · 窗口 30 分钟</button>
+            </div>
+          </div>
+        </div>
+        <div class="row-actions">
+          <button type="button" class="btn btn-secondary btn-mini" id="reviewRunBtn">执行掉线复盘</button>
+          <span class="review-cap-ctrl">
+            供电变化额度
+            <input id="powerCapInput" type="number" min="1" max="64" step="1" value="64" aria-label="供电变化保留额度">
+            / <span id="powerCapMax">64</span> 条
+            <button type="button" class="btn btn-mini" id="powerCapBtn">调整额度</button>
+          </span>
+        </div>
+        <div id="powerCapMeta" class="cap-meta"></div>
+        <div id="reviewResult" class="review-result" aria-live="polite"></div>
+        <details class="power-events-details">
+          <summary>查看供电变化台账（留存记录与淘汰情况）</summary>
+          <div id="powerEventBox" class="power-event-box"></div>
+        </details>
+      </div>
+
       <div class="card log-card">
         <div class="log-head">
           <h2>操作事件日志</h2>
@@ -141,6 +192,12 @@
           <li>方案通过后，所选端口按各自模拟延迟陆续断电；所有所选端口都出现“已确认断电”后，才提示“可以拆卸 PSU1”。</li>
           <li>若某端口断电失败，系统回滚本次全部操作：已断电端口恢复供电，延迟较晚才断电的端口同样恢复；回滚完成前“执行断电/重试”被服务端拒绝（HTTP 409）。</li>
           <li>回滚完成（阶段 restored）后才可再次执行；把故障注入改为“无故障”即可走通成功路径。</li>
+          <li><b>掉线复盘口径：</b>台账只记实际供电翻转——成功断电记 off、回滚/重置复电记 on；
+            断电指令失败（error）或在途（shutting/restoring）不产生变化，失败时仍按有电处理。</li>
+          <li>启动宽限从<b>每次确认复电</b>起算；宽限内再次断电则从下一次复电重算。
+            服务启动时样例设备视为已启动，启动前无依据判为缺证；历史变化被额度淘汰的时段同样判为缺证。</li>
+          <li>全机供电变化最多保留 <b>64 条</b>（可调小额度演示淘汰）：额度未满留全，满后新变化挤掉最旧变化；
+            演练重置造成的复电也会计入，旧轮次记录在留存范围内仍可查。</li>
         </ol>
       </details>
     </section>

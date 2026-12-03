@@ -30,6 +30,26 @@ const SCENARIOS = {
   fault:     { budget: 75, ids: ['Gi1/0/3', 'Gi1/0/4', 'Gi1/0/5'],             fault: 'Gi1/0/5', mode: 'timeout', dmin: 0.25, dmax: 0.9, rd: 0.4, run: true },
 };
 
+/* 掉线复盘三类区间的展示元信息。 */
+const REVIEW_META = {
+  power_off:   { label: '断电或启动等待', cls: 'rv-cut',  dot: '●', hint: '供电侧原因可解释：继续观察复电与设备启动' },
+  powered_on:  { label: '稳定供电仍离线', cls: 'rv-on',   dot: '●', hint: '供电稳定仍离线：可转查网络链路或设备本身' },
+  no_evidence: { label: '缺证',           cls: 'rv-noev', dot: '？', hint: '缺少供电依据：先补台账/历史再下结论' },
+};
+const REVIEW_KIND_TEXT = {
+  power_cut: '实际断电',
+  boot_wait: '复电后启动宽限内',
+  stable_powered: '越过宽限·稳定供电',
+  baseline_powered: '启动基线稳定供电',
+  before_start: '早于服务启动',
+  evicted: '历史变化已淘汰',
+};
+const POWER_SOURCE_TEXT = {
+  shutdown: '演练断电',
+  rollback_restore: '回滚复电',
+  reset_restore: '重置复电',
+};
+
 let snap = null;
 let built = false;
 const selected = new Set(['Gi1/0/3']); // 默认勾选建议方案：大厅球机（18W）
@@ -146,6 +166,13 @@ function buildPortUI(ports) {
     opt.value = p.id;
     opt.textContent = `${p.id} · ${p.name}`;
     faultSelect.appendChild(opt);
+
+    // 掉线复盘端口下拉（默认选 Gi1/0/3 大厅球机）
+    const rvOpt = document.createElement('option');
+    rvOpt.value = p.id;
+    rvOpt.textContent = `${p.id} · ${p.name}（${p.location}）`;
+    if (p.id === 'Gi1/0/3') rvOpt.selected = true;
+    $('#reviewPort').appendChild(rvOpt);
   }
   built = true;
 }
@@ -352,6 +379,7 @@ function renderState(s) {
 
   renderBanner(s);
   renderLog(s.logs);
+  renderPowerLedger(s);
   localCalc();
 
   const busy = s.phase === 'executing' || s.phase === 'rolling_back';
@@ -370,6 +398,176 @@ async function refresh() {
     $('#healthDot').className = 'dot dot-bad';
     $('#healthText').textContent = '连接中断 · 重试中';
   }
+}
+
+/* ---------------- 掉线复盘与供电台账 ---------------- */
+
+function fmtDateTime(ts) {
+  const d = new Date((Number(ts) || 0) * 1000);
+  const p2 = (n) => String(n).padStart(2, '0');
+  const p3 = (n) => String(n).padStart(3, '0');
+  return `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())} ` +
+    `${p2(d.getHours())}:${p2(d.getMinutes())}:${p2(d.getSeconds())}.${p3(d.getMilliseconds())}`;
+}
+
+function parseTimeInput(raw) {
+  const text = String(raw || '').trim();
+  if (!text) return NaN;
+  if (/^-?\d+(\.\d+)?$/.test(text)) return Number(text); // Unix 秒
+  const t = Date.parse(text.replace(' ', 'T'));
+  return Number.isFinite(t) ? t / 1000 : NaN;
+}
+
+function renderPowerLedger(s) {
+  const p = s.power;
+  if (!p) return;
+  if ($('#powerCapInput').value === '' || document.activeElement !== $('#powerCapInput')) {
+    $('#powerCapInput').value = p.cap;
+  }
+  $('#powerCapMax').textContent = p.cap_max;
+  const evicted = p.evicted_port_ids.length ? p.evicted_port_ids.join('、') : '无';
+  $('#powerCapMeta').innerHTML = `
+    <span>留存 <b>${p.retained}</b> / 额度 ${p.cap} 条</span>
+    <span>进程启动后累计记录 <b>${p.total_recorded}</b> 条</span>
+    <span>已淘汰 <b class="${p.dropped_total ? 'cap-warn' : ''}">${p.dropped_total}</b> 条</span>
+    <span>受淘汰影响端口：${escapeHtml(evicted)}</span>
+    <span>服务启动基线：${escapeHtml(fmtDateTime(p.started_at))}</span>`;
+
+  const box = $('#powerEventBox');
+  if (!p.events.length) {
+    box.innerHTML = '<p class="pe-empty">暂无供电变化（样例设备自服务启动起稳定供电）。执行断电/回滚/重置后这里会按时间顺序列出实际翻转。</p>';
+    return;
+  }
+  box.innerHTML = p.events.map((ev) => `
+    <div class="pe-line pe-${ev.state}">
+      <span class="pe-seq">#${ev.seq}</span>
+      <span class="pe-state">${ev.state === 'off' ? '断电 off' : '复电 on '}</span>
+      <span class="pe-port">${escapeHtml(ev.port_id)}</span>
+      <span class="pe-time">${escapeHtml(ev.time_full)}</span>
+      <span class="pe-src">${escapeHtml(POWER_SOURCE_TEXT[ev.source] || ev.source)}</span>
+      <span class="pe-run">轮次 ${escapeHtml(ev.run_id || '—')}</span>
+    </div>`).join('');
+}
+
+function renderReviewResult(r) {
+  const box = $('#reviewResult');
+  if (!r) { box.innerHTML = ''; return; }
+  const t = r.totals;
+  const rows = r.segments.map((seg) => {
+    const meta = REVIEW_META[seg.category] || REVIEW_META.no_evidence;
+    return `
+      <tr class="rv-row ${meta.cls}">
+        <td><span class="rv-dot">${meta.dot}</span> ${meta.label}</td>
+        <td class="rv-kind">${escapeHtml(REVIEW_KIND_TEXT[seg.kind] || seg.kind)}</td>
+        <td class="mono">${escapeHtml(seg.start)}<br>~ ${escapeHtml(seg.end)}</td>
+        <td class="mono rv-dur">${fmtW(seg.duration_s)}s</td>
+        <td class="rv-reason">${escapeHtml(seg.reason)}</td>
+      </tr>`;
+  }).join('');
+  const warnHtml = r.warnings.length
+    ? `<ul class="rv-warnings">${r.warnings.map((w) => `<li>${escapeHtml(w)}</li>`).join('')}</ul>` : '';
+  box.innerHTML = `
+    <div class="rv-head">
+      <h4>复盘结果 · ${escapeHtml(r.port_id)}（${escapeHtml(r.port_name)}）</h4>
+      <div class="rv-totals">
+        <span class="rv-pill rv-cut">断电/启动等待 <b>${fmtW(t.power_off_s)}s</b></span>
+        <span class="rv-pill rv-on">稳定供电仍离线 <b>${fmtW(t.powered_on_s)}s</b></span>
+        <span class="rv-pill rv-noev">缺证 <b>${fmtW(t.no_evidence_s)}s</b></span>
+        <span class="rv-pill">窗口合计 <b>${fmtW(t.window_s)}s</b></span>
+      </div>
+    </div>
+    <table class="rv-table">
+      <thead><tr><th>分类</th><th>子类</th><th>区间</th><th>时长</th><th>判定依据</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table>
+    ${warnHtml}
+    <p class="rv-suggestion"><b>值班建议：</b>${escapeHtml(r.suggestion)}</p>
+    <details class="rv-detail">
+      <summary>查看判定所用的该端口留存变化与启动宽限区间</summary>
+      <div class="rv-raw">
+        <p><b>留存变化（${r.power.retained_port_events.length} 条）：</b></p>
+        ${r.power.retained_port_events.length ? r.power.retained_port_events.map((ev) =>
+          `<div class="pe-line pe-${ev.state}"><span class="pe-seq">#${ev.seq}</span>` +
+          `<span class="pe-state">${ev.state === 'off' ? '断电' : '复电'}</span>` +
+          `<span class="pe-time">${escapeHtml(ev.time_full)}</span>` +
+          `<span class="pe-src">${escapeHtml(POWER_SOURCE_TEXT[ev.source] || ev.source)}</span></div>`).join('')
+          : '<p class="pe-empty">无留存变化。</p>'}
+        <p><b>启动宽限区间（${r.power.boot_waits.length} 段，宽限 ${fmtW(r.grace_s)}s）：</b></p>
+        ${r.power.boot_waits.length ? r.power.boot_waits.map((w) =>
+          `<div class="pe-line rv-wait"><span class="pe-time mono">${escapeHtml(w.start)} ~ ${escapeHtml(w.end)}</span></div>`).join('')
+          : '<p class="pe-empty">无（窗口依据内没有确认复电）。</p>'}
+      </div>
+    </details>`;
+}
+
+function renderReviewError(err) {
+  const box = $('#reviewResult');
+  const msg = err.data?.detail?.message || err.message || '复盘请求失败';
+  box.innerHTML = `<div class="verdict-box verdict-err"><h4>❌ 复盘参数有误</h4><p>${escapeHtml(msg)}</p></div>`;
+}
+
+async function runReview() {
+  const startTs = parseTimeInput($('#reviewStart').value);
+  const endTs = parseTimeInput($('#reviewEnd').value);
+  const grace = parseFloat($('#reviewGrace').value);
+  const btn = $('#reviewRunBtn');
+  if (!Number.isFinite(startTs) || !Number.isFinite(endTs)) {
+    $('#reviewResult').innerHTML = '<div class="verdict-box verdict-err"><h4>❌ 时刻无法解析</h4><p>请填写 “YYYY-MM-DD HH:MM:SS” 或 Unix 秒时间戳。</p></div>';
+    return;
+  }
+  btn.disabled = true;
+  const old = btn.textContent;
+  btn.textContent = '复盘中…';
+  try {
+    const r = await postJSON('/api/offline-review', {
+      port_id: $('#reviewPort').value,
+      alarm_start: startTs,
+      alarm_end: endTs,
+      grace_s: Number.isFinite(grace) ? grace : 0,
+    });
+    // 回填为标准时间字符串，便于值班员核对
+    $('#reviewStart').value = r.alarm_start;
+    $('#reviewEnd').value = r.alarm_end;
+    renderReviewResult(r);
+  } catch (err) {
+    renderReviewError(err);
+  } finally {
+    btn.textContent = old;
+    btn.disabled = false;
+  }
+}
+
+async function applyPowerCap() {
+  const cap = parseInt($('#powerCapInput').value, 10);
+  if (!Number.isFinite(cap)) return;
+  try {
+    await postJSON('/api/power/cap', { cap });
+    await refresh();
+  } catch (err) {
+    renderReviewError(err);
+  }
+}
+
+function fillQuickReview(kind) {
+  if (!snap) return;
+  const pid = $('#reviewPort').value;
+  const portEvents = (snap.power?.events || []).filter((ev) => ev.port_id === pid);
+  const now = snap.server_time;
+  if (kind === 'now5' || kind === 'now30') {
+    const mins = kind === 'now5' ? 5 : 30;
+    $('#reviewStart').value = fmtDateTime(now - mins * 60);
+    $('#reviewEnd').value = fmtDateTime(now);
+    return;
+  }
+  // recent：取该端口最近一次 off 到其后首个 on（没有 on 就到当前时间）
+  const lastOff = [...portEvents].reverse().find((ev) => ev.state === 'off');
+  if (!lastOff) {
+    $('#reviewResult').innerHTML = '<div class="verdict-box verdict-warn"><h4>⏳ 该端口暂无断电记录</h4><p>可先执行一次断电演练，或改用“结束=现在”的时间窗口。</p></div>';
+    return;
+  }
+  const restore = portEvents.find((ev) => ev.state === 'on' && ev.ts > lastOff.ts);
+  $('#reviewStart').value = fmtDateTime(lastOff.ts);
+  $('#reviewEnd').value = fmtDateTime(restore ? restore.ts : now);
 }
 
 /* ---------------- 动作 ---------------- */
@@ -521,6 +719,18 @@ $('#logClearBtn').addEventListener('click', () => {
   logClearMark = snap ? Math.max(...snap.logs.map((l) => l.id)) : 0;
   $('#logBox').innerHTML = '';
 });
+
+/* 掉线复盘控件 */
+$('#reviewRunBtn').addEventListener('click', runReview);
+$('#powerCapBtn').addEventListener('click', applyPowerCap);
+$('#powerCapInput').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') applyPowerCap();
+});
+$('#reviewChips').addEventListener('click', (e) => {
+  const chip = e.target.closest('.chip');
+  if (chip) fillQuickReview(chip.dataset.rq);
+});
+$('#reviewPort').addEventListener('change', () => { $('#reviewResult').innerHTML = ''; });
 
 /* ---------------- 启动轮询 ---------------- */
 refresh();

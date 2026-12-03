@@ -4,7 +4,7 @@
 1. 按每个端口的 **PoE 协商功率** 核算，而不是 PoE 等级上限。
 2. 勾选端口中若包含门禁等关键端口 -> 方案退回，不改变任何供电状态。
 3. 断开所选端口后，剩余协商负载仍大于剩余电源预算 -> 方案退回，保持原供电。
-4. 方案通过后并发执行各端口断电，每个端口带可配置的模拟延迟；
+4. 方案通过后并发执行各端口端口断电，每个端口带可配置的模拟延迟；
    可注入一个端口断电失败（超时 / 被拒）。
 5. 全部所选端口确认断电 -> 阶段 ``ready_remove``，页面提示可以拆卸电源。
 6. 任一断电失败 -> 进入 ``rolling_back``：等待所有断电作业落定（包含延迟较晚、
@@ -16,7 +16,18 @@
     shutting    断电指令已下发，延迟等待中（实际尚未断电）
     off         已确认断电，无 PoE 输出
     error       断电失败，端口仍实际供电
-    restoring   回滚恢复供电中
+    restoring   回滚恢复供电中（实际仍断电，恢复指令在途）
+
+供电变化台账（用于掉线复盘）：
+7. 仅记录**实际**供电翻转：成功断电记 off，回滚/重置复电记 on；
+   断电指令未生效（error）或在途（shutting/restoring）不产生变化记录。
+8. 全机最多保留 ``POWER_CAP_MAX``(64) 条变化，额度可调小演示淘汰：
+   未满留全；满后新变化挤掉最旧变化。被淘汰过记录的端口，其无留存依据的
+   早期时段在复盘中判为“缺证”。
+9. 服务启动时样例设备视为已启动：启动时刻之前无依据（缺证），启动后到首个
+   变化之间按稳定供电处理，不赠送启动宽限。
+10. 掉线复盘按告警窗口把时间切成：断电或启动等待 / 稳定供电仍离线 / 缺证三类。
+    启动宽限从每次确认复电（on 变化）起算；宽限内再次断电则按后一次复电重算。
 """
 from __future__ import annotations
 
@@ -28,12 +39,26 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 
 
+# 全机供电变化记录的额度上下限（默认 64，可调小演示淘汰）。
+POWER_CAP_MIN = 1
+POWER_CAP_DEFAULT = 64
+POWER_CAP_MAX = 64
+# 启动宽限秒数的入参上限，仅用于表单防护，不改变业务语义。
+GRACE_MAX_S = 3600.0
+
+
 def _now() -> float:
     return time.time()
 
 
 def _clock(ts: float) -> str:
     return time.strftime("%H:%M:%S", time.localtime(ts)) + f".{int((ts % 1) * 1000):03d}"
+
+
+def _clock_full(ts: float) -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts)) + (
+        f".{int((ts % 1) * 1000):03d}"
+    )
 
 
 @dataclass
@@ -117,8 +142,40 @@ class PlanRejected(Exception):
         super().__init__("plan rejected")
 
 
+class ReviewError(ValueError):
+    """掉线复盘入参非法（端口不存在、窗口颠倒、额度越界等）。"""
+
+
 class BusyError(RuntimeError):
     """当前演练尚未到达可再次执行的阶段。"""
+
+
+@dataclass
+class PowerEvent:
+    """一次端口**实际**供电翻转记录（断电 off / 复电 on）。
+
+    seq 为全机供电变化的全局序号（自进程启动起单调递增，淘汰不改序号）；
+    run_id 为触发该变化的演练轮次（重置复电记为该轮 id；进程启动基线不入表）。
+    """
+
+    seq: int
+    port_id: str
+    state: str  # off | on
+    ts: float
+    source: str  # shutdown | rollback_restore | reset_restore
+    run_id: Optional[str]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "seq": self.seq,
+            "port_id": self.port_id,
+            "state": self.state,
+            "ts": round(self.ts, 3),
+            "time": _clock(self.ts),
+            "time_full": _clock_full(self.ts),
+            "source": self.source,
+            "run_id": self.run_id,
+        }
 
 
 class DrillEngine:
@@ -131,6 +188,13 @@ class DrillEngine:
         self.run: Optional[Run] = None
         self.logs: list[dict[str, Any]] = []
         self._log_seq = 0
+        # 供电变化台账：全机共享一条有界列表（默认最多 64 条，可调小演示淘汰）。
+        self.started_at: float = _now()
+        self.power_cap: int = POWER_CAP_DEFAULT
+        self.power_events: list[PowerEvent] = []
+        self._power_seq = 0
+        self._power_dropped_total = 0
+        self._power_evicted_ports: set[str] = set()
         self.sim_defaults: dict[str, Any] = {
             "delay_min": 0.3,
             "delay_max": 1.2,
@@ -150,6 +214,76 @@ class DrillEngine:
             f"演练台已就绪：{len(self.ports)} 个 PoE 端口在线，按协商功率合计 {total:.2f}W。",
         )
         self.add_log("info", "操作流程：填写 PSU2 功率预算 → 勾选拟断电端口 → 校验方案 → 执行断电。")
+        self.add_log(
+            "info",
+            f"服务启动基线：样例设备均视为已启动且稳定供电（启动时刻 {_clock_full(self.started_at)}），"
+            f"供电变化台账额度 {self.power_cap} 条，启动之前的时段无依据、复盘判为缺证。",
+        )
+
+    # ---------------------------------------------------- 供电变化台账（有界）
+    def _record_power(self, pid: str, state: str, source: str, run_id: Optional[str]) -> PowerEvent:
+        """登记一次实际供电翻转并执行全局额度淘汰（满后挤掉最旧变化）。"""
+        self._power_seq += 1
+        event = PowerEvent(
+            seq=self._power_seq, port_id=pid, state=state,
+            ts=_now(), source=source, run_id=run_id,
+        )
+        self.power_events.append(event)
+        overflow = len(self.power_events) - self.power_cap
+        if overflow > 0:
+            dropped = self.power_events[:overflow]
+            self.power_events = self.power_events[overflow:]
+            self._power_dropped_total += len(dropped)
+            self._power_evicted_ports.update(ev.port_id for ev in dropped)
+            old = dropped[-1]
+            self.add_log(
+                "warn",
+                f"供电变化已达额度 {self.power_cap} 条：淘汰最旧 {len(dropped)} 条"
+                f"（截至序号 {old.seq}、{old.port_id} {old.state}），累计淘汰 "
+                f"{self._power_dropped_total} 条；被淘汰端口的早期时段复盘将判为缺证。",
+            )
+        return event
+
+    def set_power_cap(self, cap: int) -> dict[str, Any]:
+        """调小/恢复全机供电变化额度；立即按新额度淘汰最旧记录。"""
+        cap = int(cap)
+        if not POWER_CAP_MIN <= cap <= POWER_CAP_MAX:
+            raise ReviewError(
+                f"供电变化额度必须在 {POWER_CAP_MIN}~{POWER_CAP_MAX} 条之间，收到 {cap}。"
+            )
+        old_cap = self.power_cap
+        self.power_cap = cap
+        evicted = 0
+        if len(self.power_events) > cap:
+            dropped = self.power_events[: len(self.power_events) - cap]
+            self.power_events = self.power_events[len(self.power_events) - cap:]
+            evicted = len(dropped)
+            self._power_dropped_total += evicted
+            self._power_evicted_ports.update(ev.port_id for ev in dropped)
+        self.add_log(
+            "info",
+            f"供电变化额度由 {old_cap} 调整为 {cap} 条"
+            + (f"，并立即淘汰最旧 {evicted} 条变化。" if evicted else "，当前记录数未超限，无淘汰。"),
+        )
+        return self.power_summary()
+
+    def power_summary(self) -> dict[str, Any]:
+        return {
+            "cap": self.power_cap,
+            "cap_min": POWER_CAP_MIN,
+            "cap_max": POWER_CAP_MAX,
+            "retained": len(self.power_events),
+            "total_recorded": self._power_seq,
+            "dropped_total": self._power_dropped_total,
+            "evicted_port_ids": sorted(self._power_evicted_ports),
+            "started_at": round(self.started_at, 3),
+        }
+
+    def power_snapshot(self) -> dict[str, Any]:
+        return {
+            **self.power_summary(),
+            "events": [ev.to_dict() for ev in self.power_events],
+        }
 
     # ---------------------------------------------------------------- 台账
     @staticmethod
@@ -302,6 +436,7 @@ class DrillEngine:
             "totals": self._totals(),
             "logs": list(self.logs[-200:]),
             "sim_defaults": self.sim_defaults,
+            "power": self.power_snapshot(),
         }
 
     # ------------------------------------------------------------- 执行断电
@@ -427,6 +562,8 @@ class DrillEngine:
         port.updated_at = _now()
         if pid not in run.off_confirmed:
             run.off_confirmed.append(pid)
+        # 仅实际断电落定才登记供电变化（在途 shutting 与失败 error 均不登记）。
+        self._record_power(pid, "off", "shutdown", run.run_id)
         self.add_log(
             "success",
             f"端口 {pid}（{port.name}）已确认断电，协商功率 {port.negotiated_w:.2f}W "
@@ -547,12 +684,20 @@ class DrillEngine:
         port.updated_at = _now()
         if pid not in run.restored_ports:
             run.restored_ports.append(pid)
+        # 实际复电落定才登记 on 变化；恢复宽限从该时刻起算。
+        self._record_power(pid, "on", "rollback_restore", run.run_id)
         self.add_log("success", f"端口 {pid}（{port.name}）已恢复供电，页面实际状态：供电中。")
 
     # ---------------------------------------------------------------- 重置
     async def reset(self) -> dict[str, Any]:
         """取消未完成作业并把全部端口恢复到初始供电状态（用于开始下一轮演练）。"""
         run = self.run
+        run_id = run.run_id if run is not None else None
+        # 取消前先快照实际断电端口：恢复在途（restoring）的端口此前确实处于断电，
+        # 取消处理器会把状态直接置 powered，必须靠这份快照保证重置复电不被漏记。
+        off_before = [
+            pid for pid, port in self.ports.items() if port.status in ("off", "restoring")
+        ]
         if run is not None:
             tasks = list(run.tasks)
             for task in tasks:
@@ -560,9 +705,212 @@ class DrillEngine:
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
         for port in self.ports.values():
+            # 取消在途断电（shutting）时供电从未中断，不产生变化记录。
             port.status = "powered"
             port.message = "供电正常（演练已重置）"
             port.updated_at = _now()
+        for pid in off_before:
+            self._record_power(pid, "on", "reset_restore", run_id)
         self.run = None
         self.add_log("info", "演练已重置：未完成作业已取消，全部端口恢复初始供电状态。")
+        if off_before:
+            self.add_log(
+                "success",
+                f"重置复电已计入供电变化台账：{len(off_before)} 个断电端口（{'、'.join(off_before)}）"
+                "恢复供电，旧轮次记录在留存范围内仍可查。",
+            )
         return self.snapshot()
+
+    # ------------------------------------------------------------- 掉线复盘
+    @staticmethod
+    def _boot_wait_deadlines(events: list[PowerEvent], grace_s: float) -> list[tuple[float, float]]:
+        """根据 on/off 变化求启动等待区间（半开 [start, end)）。
+
+        宽限从每次确认复电（on）起算；宽限期内再次断电（off 落在宽限内）时，
+        宽限在断电时刻被提前打断——截止前的时段仍属启动等待，之后按断电处理，
+        并从下一次复电重新起算宽限。无打断时区间为 [on, on+grace)。
+        """
+        waits: list[tuple[float, float]] = []
+        for i, ev in enumerate(events):
+            if ev.state != "on":
+                continue
+            start = ev.ts
+            deadline = start + max(0.0, grace_s)
+            later_off = next(
+                (e.ts for e in events[i + 1:] if e.ts > start and e.state == "off"),
+                None,
+            )
+            if later_off is not None and later_off < deadline:
+                # 宽限期间再断电：等待区间截断到断电时刻，剩余宽限作废、按下次复电重算。
+                end = later_off
+            else:
+                end = deadline
+            waits.append((start, end))
+        return waits
+
+    def review_offline(
+        self,
+        *,
+        port_id: str,
+        alarm_start: float,
+        alarm_end: float,
+        grace_s: float,
+    ) -> dict[str, Any]:
+        """对单个端口的一次离线告警窗口做供电复盘（纯读，不改任何台账）。
+
+        划分口径（半开区间，切点取窗口内全部留存变化时刻）：
+        * power_off   断电或启动等待：实际断电，或确认复电后的启动宽限内；
+        * powered_on  稳定供电仍离线：越过启动宽限后仍有稳定供电（该查网络/设备）；
+        * no_evidence 缺证：进程启动前，或该端口历史变化被额度淘汰、无留存依据。
+        """
+        port_id = str(port_id)
+        if port_id not in self.ports:
+            raise ReviewError(f"端口 {port_id} 不存在，无法复盘。")
+        if not alarm_end > alarm_start:
+            raise ReviewError("告警结束时刻必须晚于开始时刻。")
+        grace_s = float(grace_s)
+        if not 0.0 <= grace_s <= GRACE_MAX_S:
+            raise ReviewError(f"启动宽限秒数必须在 0~{GRACE_MAX_S:g} 之间。")
+
+        port = self.ports[port_id]
+        retained = [ev for ev in self.power_events if ev.port_id == port_id]
+        in_window = [ev for ev in retained if alarm_start < ev.ts < alarm_end]
+        waits = self._boot_wait_deadlines(retained, grace_s)
+        evicted = port_id in self._power_evicted_ports
+
+        # 切点：窗口两端 + 窗口内全部变化时刻 + 落在窗口内的启动宽限截止时刻
+        # + 服务启动基线时刻（跨基线区间必须在此切开，否则会被整段误判为缺证）。
+        cut_set = {alarm_start, alarm_end}
+        if alarm_start < self.started_at < alarm_end:
+            cut_set.add(self.started_at)
+        for ev in in_window:
+            cut_set.add(ev.ts)
+        for _, deadline in waits:
+            if alarm_start < deadline < alarm_end:
+                cut_set.add(deadline)
+        cuts = sorted(cut_set)
+
+        def classify(t: float) -> tuple[str, str, str]:
+            """返回 (大类, 子类, 依据说明)。t 为所属半开区间的内部时刻。"""
+            # 1) 进程启动之前没有任何依据。
+            if t < self.started_at:
+                return ("no_evidence", "before_start",
+                        f"早于服务启动基线 {_clock_full(self.started_at)}，进程启动前无供电记录。")
+            # 2) 启动等待：落在某次确认复电后的宽限区间内。
+            for start, deadline in waits:
+                if start <= t < deadline:
+                    return ("power_off", "boot_wait",
+                            f"已确认复电（{_clock_full(start)}），处于 {grace_s:g}s 启动宽限内"
+                            f"（等待至 {_clock_full(deadline)}）。")
+            # 3) 依据留存变化确定实际供电电平。
+            prior = [ev for ev in retained if ev.ts <= t]
+            if prior:
+                state = prior[-1].state
+                if state == "off":
+                    return ("power_off", "power_cut",
+                            f"最近一次留存变化为 {_clock_full(prior[-1].ts)} 断电，实际无 PoE 输出。")
+                return ("powered_on", "stable_powered",
+                        f"最近一次留存变化为 {_clock_full(prior[-1].ts)} 复电，且已越过启动宽限，"
+                        "供电稳定但设备仍离线。")
+            # 4) 启动后无该端口的任何留存变化。
+            if evicted:
+                return ("no_evidence", "evicted",
+                        "该端口的历史变化已被台账额度淘汰，留存范围内无依据。")
+            return ("powered_on", "baseline_powered",
+                    f"服务启动基线（{_clock_full(self.started_at)}）即视为已启动并稳定供电，"
+                    "之后无供电变化。")
+
+        raw: list[dict[str, Any]] = []
+        for left, right in zip(cuts, cuts[1:]):
+            if right <= left:
+                continue
+            category, kind, reason = classify((left + right) / 2.0)
+            raw.append({
+                "start_ts": round(left, 3), "end_ts": round(right, 3),
+                "start": _clock_full(left), "end": _clock_full(right),
+                "duration_s": round(right - left, 3),
+                "category": category, "kind": kind, "reason": reason,
+            })
+
+        # 合并相邻同类同子类区间（正常不会出现，防御性保持区间可读）。
+        merged: list[dict[str, Any]] = []
+        for seg in raw:
+            if (merged and merged[-1]["category"] == seg["category"]
+                    and merged[-1]["kind"] == seg["kind"]
+                    and abs(merged[-1]["end_ts"] - seg["start_ts"]) < 1e-6):
+                merged[-1]["end_ts"] = seg["end_ts"]
+                merged[-1]["end"] = seg["end"]
+                merged[-1]["duration_s"] = round(
+                    merged[-1]["end_ts"] - merged[-1]["start_ts"], 3
+                )
+            else:
+                merged.append(dict(seg))
+
+        totals = {
+            "window_s": round(alarm_end - alarm_start, 3),
+            "power_off_s": round(sum(s["duration_s"] for s in merged if s["category"] == "power_off"), 3),
+            "powered_on_s": round(sum(s["duration_s"] for s in merged if s["category"] == "powered_on"), 3),
+            "no_evidence_s": round(sum(s["duration_s"] for s in merged if s["category"] == "no_evidence"), 3),
+        }
+
+        cats = {s["category"] for s in merged}
+        if "no_evidence" in cats and "powered_on" in cats:
+            suggestion = (
+                "先补齐缺证时段的供电依据（交换机/PDU 历史），再对“稳定供电仍离线”区间转查网络链路"
+                "与设备本身；断电或启动等待区间继续观察复电与启动。"
+            )
+        elif "powered_on" in cats:
+            suggestion = (
+                "存在稳定供电但设备仍离线的区间：供电侧可排除，应转查网络链路（交换机端口/VLAN/上联）"
+                "与设备本身（系统挂死、配置、硬件故障）。"
+            )
+        elif "no_evidence" in cats:
+            suggestion = "窗口依据不足：先补齐供电历史，暂不具备转查网络/设备的供电侧结论。"
+        else:
+            suggestion = (
+                "整个告警窗口都能由断电或启动等待解释：先观察复电与设备启动，暂不转查网络/设备。"
+            )
+
+        warnings: list[str] = []
+        if evicted:
+            warnings.append(
+                f"端口 {port_id} 的部分历史变化已被额度淘汰（全机额度 {self.power_cap} 条、"
+                f"累计淘汰 {self._power_dropped_total} 条），相关时段判为缺证。"
+            )
+        if alarm_start < self.started_at:
+            warnings.append(
+                f"告警开始早于服务启动基线 {_clock_full(self.started_at)}，"
+                "启动之前的时段无供电依据，判为缺证。"
+            )
+        if alarm_end > _now():
+            warnings.append("告警结束时刻晚于当前时间，窗口末端按当前已知记录判定。")
+        if not retained:
+            warnings.append(
+                "留存范围内没有该端口的供电变化记录：未被淘汰时按启动基线稳定供电处理，"
+                "被淘汰过则全部判为缺证。"
+            )
+
+        return {
+            "port_id": port_id,
+            "port_name": port.name,
+            "alarm_start": _clock_full(alarm_start),
+            "alarm_end": _clock_full(alarm_end),
+            "alarm_start_ts": round(alarm_start, 3),
+            "alarm_end_ts": round(alarm_end, 3),
+            "grace_s": grace_s,
+            "generated_at_ts": round(_now(), 3),
+            "segments": merged,
+            "totals": totals,
+            "suggestion": suggestion,
+            "warnings": warnings,
+            "power": {
+                "summary": self.power_summary(),
+                "retained_port_events": [ev.to_dict() for ev in retained],
+                "boot_waits": [
+                    {"start": _clock_full(a), "end": _clock_full(b),
+                     "start_ts": round(a, 3), "end_ts": round(b, 3)}
+                    for a, b in waits
+                ],
+                "evicted": evicted,
+            },
+        }

@@ -11,8 +11,8 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from .engine import BusyError, DrillEngine, PlanRejected
-from .models import ExecuteIn, ValidateIn
+from .engine import BusyError, DrillEngine, PlanRejected, ReviewError
+from .models import ExecuteIn, OfflineReviewIn, PowerCapIn, ValidateIn
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
@@ -24,6 +24,8 @@ app = FastAPI(
         "接入交换机更换电源前的演练：填写剩余电源功率预算、勾选拟断电端口，"
         "按端口 PoE 协商功率核算；选中门禁等关键端口或断电后仍超预算即退回并保持原供电；"
         "样例交换机模拟端口断电延迟与失败；失败时所有已断/晚断端口自动恢复，恢复后才可重试。"
+        "另提供掉线复盘：按有界供电变化台账（默认 64 条、可调小演示淘汰）把一次离线告警"
+        "窗口划分为断电或启动等待 / 稳定供电仍离线 / 缺证三类区间。"
     ),
 )
 
@@ -109,3 +111,44 @@ async def execute(body: ExecuteIn) -> dict:
 async def reset() -> dict:
     """重置演练：取消在途作业，全部端口恢复初始供电。"""
     return await engine.reset()
+
+
+@app.get("/api/power/events", tags=["offline-review"])
+def get_power_events() -> dict:
+    """供电变化台账：留存的全机供电翻转记录、额度与累计淘汰统计。"""
+    return engine.power_snapshot()
+
+
+@app.post("/api/power/cap", tags=["offline-review"])
+def set_power_cap(body: PowerCapIn) -> dict:
+    """调整全机供电变化保留额度（1~64，默认 64；调小立即淘汰最旧记录）。"""
+    try:
+        summary = engine.set_power_cap(body.cap)
+    except ReviewError as exc:
+        raise HTTPException(
+            status_code=400, detail={"code": "REVIEW_INVALID", "message": str(exc)}
+        ) from exc
+    return {"ok": True, "power": summary}
+
+
+@app.post("/api/offline-review", tags=["offline-review"])
+def offline_review(body: OfflineReviewIn) -> dict:
+    """掉线复盘：按实际供电记录把告警窗口切成断电/启动等待、稳定供电仍离线、缺证。"""
+    try:
+        result = engine.review_offline(
+            port_id=body.port_id,
+            alarm_start=body.alarm_start,
+            alarm_end=body.alarm_end,
+            grace_s=body.grace_s,
+        )
+    except ReviewError as exc:
+        raise HTTPException(
+            status_code=400, detail={"code": "REVIEW_INVALID", "message": str(exc)}
+        ) from exc
+    engine.add_log(
+        "info",
+        f"掉线复盘：端口 {result['port_id']} 窗口 {result['alarm_start']} ~ {result['alarm_end']}，"
+        f"宽限 {body.grace_s:g}s → 断电/启动等待 {result['totals']['power_off_s']}s、"
+        f"稳定供电仍离线 {result['totals']['powered_on_s']}s、缺证 {result['totals']['no_evidence_s']}s。",
+    )
+    return result

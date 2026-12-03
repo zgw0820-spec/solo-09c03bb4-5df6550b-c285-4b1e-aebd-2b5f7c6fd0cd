@@ -10,6 +10,10 @@
 - 页面每 0.5s 轮询并显示每个端口的**实际供电状态**与事件日志；
 - 所选端口全部确认断电后才提示「可以拆卸 PSU1」；
 - 断电失败时，已断和延迟较晚才断的端口**全部回滚恢复**，回滚完成前重试被服务端锁定（HTTP 409），恢复后才可重试。
+- **掉线复盘**：选端口、填一次离线告警的起止时刻与启动宽限秒数，按全机供电变化台账把告警时段切成
+  「断电或启动等待 / 稳定供电仍离线 / 缺证」三类区间，辅助值班员决定何时转查网络或设备。
+- 全机供电变化**最多留 64 条**（额度可调小演示淘汰）：未满留全、满后挤掉最旧；仅记实际供电翻转，
+  演练重置造成的复电也记账，旧轮次记录在留存范围内仍可查。
 
 ---
 
@@ -29,6 +33,13 @@
 | 所选端口都确认断电才提示可拆 | `engine.py::_supervisor` → `phase=ready_remove` | 仅当全部 worker 成功落定才进入 `ready_remove`，横幅出现「可以拆卸故障电源 PSU1」 |
 | 失败后已断和晚些才断的端口都要恢复 | `engine.py::_rollback` | supervisor 先 `gather` 全部断电作业（含延迟最长、最晚生效的端口），再对所有 `off` 端口并发执行恢复；兜底 sweep 保证所选端口全部回到 `powered` |
 | 恢复后才可重试 | 运行阶段机 + `start_execution` 守卫 | `executing/rolling_back/ready_remove` 期间执行返回 409 `RUN_BUSY`；回滚结束 `phase=restored` 后才接受新执行；前端按钮与横幅重试同样按阶段门控 |
+| 掉线复盘：选端口+告警起止+启动宽限 | `app/engine.py::DrillEngine.review_offline`、`POST /api/offline-review`、前端「🔎 掉线复盘」卡 | 时刻支持 Unix 秒或 `YYYY-MM-DD HH:MM:SS` 字符串（服务端本地时区）；纯读，不改台账，同一时点多次复盘结果一致 |
+| 告警时段三分类 | `review_offline` 切点分类 + `_boot_wait_deadlines` | 按窗口内留存变化时刻、启动宽限截止、服务启动基线切点，逐半开区间判为 `power_off`（断电 `power_cut`/启动等待 `boot_wait`）、`powered_on`（稳定供电仍离线 `stable_powered`/基线供电 `baseline_powered`）、`no_evidence`（启动前 `before_start`/淘汰 `evicted`） |
+| 宽限从确认复电起算、期内再断电重算 | `_boot_wait_deadlines` | 每次 `on` 起算 `[on, on+grace)`；宽限内出现 `off` 则该等待截断到断电时刻，剩余宽限作废，从下一次 `on` 重新起算 |
+| 仅记实际供电翻转 | `engine.py::_record_power` 三个挂点 | 成功断电记 `off`（shutdown）、回滚复电记 `on`（rollback_restore）、重置复电记 `on`（reset_restore）；失败 `error` 与在途 `shutting/restoring` 不记账——失败/恢复等待期间的实际电平按规则仍是有电/断电 |
+| 服务启动视为已启动 | `DrillEngine.started_at` 基线 | 启动前无依据判缺证；启动后到首个变化之间按稳定供电（`baseline_powered`），不赠送宽限 |
+| 全机最多 64 条、可调小演示淘汰 | `_record_power` / `set_power_cap` + `POST /api/power/cap` | 全局序号单调、淘汰不改序号；未满留全，满后新变化挤掉最旧；调小额度立即淘汰，并登记受影响端口，其无依据时段复盘判缺证 |
+| 重置复电也记账、旧轮次可查 | `engine.py::reset`（取消前快照 `off/restoring`） | 取消在途作业后对实际断电端口补记 `reset_restore`；台账不随 reset 清空，事件带 `run_id` 区分轮次 |
 | Docker Compose 启动网页 | `Dockerfile`、`docker-compose.yml` | `docker compose up --build`，宿主 8000 端口（可用 `HOST_PORT` 覆盖），带健康检查 |
 | 交付前核对并自测 | `tests/`、`scripts/selftest.py`、`docs/selftest-run.txt` | 12 项 pytest + 32 项 live HTTP 端到端 + 20 项 jsdom 前端冒烟，全部通过（见第六节） |
 
@@ -44,17 +55,20 @@
 ├── .dockerignore / .gitignore
 ├── app/
 │   ├── main.py                 # FastAPI 路由：/、/api/health、/api/state、/api/ports、
-│   │                           #   /api/plan/validate、/api/execute、/api/reset
-│   ├── models.py               # Pydantic 入参校验（预算>0、延迟区间、故障端口空值归一）
-│   ├── engine.py               # 样例交换机台账 + 核算规则 + 异步演练状态机/回滚
+│   │                           #   /api/plan/validate、/api/execute、/api/reset、
+│   │                           #   /api/power/events、/api/power/cap、/api/offline-review
+│   ├── models.py               # Pydantic 入参（预算/延迟/故障、额度 1~64、复盘时刻与宽限校验）
+│   ├── engine.py               # 台账 + 核算 + 演练状态机/回滚 + 有界供电变化台账 + 掉线复盘算法
 │   └── static/
-│       ├── index.html          # 演练页结构（中文运维话术）
-│       ├── styles.css          # 响应式深色日志/状态主题，无外部 CDN
-│       └── app.js              # 轮询、勾选、校验/执行、场景按钮、日志渲染（原生 JS）
-├── tests/test_drill.py         # 12 项 pytest（TestClient，覆盖规则与状态机）
-├── scripts/selftest.py         # 32 项标准库端到端自测（打运行中的服务）
+│       ├── index.html          # 演练页 + 掉线复盘卡（端口/告警时刻/宽限/额度/台账）
+│       ├── styles.css          # 响应式深色日志/状态/复盘主题，无外部 CDN
+│       └── app.js              # 轮询、勾选、校验/执行、场景、复盘渲染、台账与额度（原生 JS）
+├── tests/
+│   ├── test_drill.py           # 12 项演练规则与状态机 pytest
+│   └── test_offline_review.py  # 15 项供电台账与掉线复盘 pytest
+├── scripts/selftest.py         # 54 项标准库端到端自测（打运行中的服务）
 ├── scripts/run-dev.sh          # 无 Docker 时一键建 venv、装依赖并启动
-└── docs/selftest-run.txt       # 最近一次 live 自测完整输出（32/32）
+└── docs/selftest-run.txt       # 最近一次 live 自测完整输出（54/54）
 ```
 
 ## 三、快速启动
@@ -132,8 +146,43 @@ idle ──execute(校验通过)──▶ executing ──全部成功──▶ 
 | GET | `/api/state` | 完整快照：阶段、当前 run、10 端口实际状态、汇总负载、最近 200 条日志、模拟默认值 |
 | GET | `/api/ports` | 端口台账 + 实时状态 + 汇总（轻量） |
 | POST | `/api/plan/validate` | 入参 `{budget_w, port_ids}`；纯核算，返回 `ok/reasons/warnings/各项功率/关键端口`，不改状态 |
-| POST | `/api/execute` | 入参在 validate 基础上增加 `delay_min/delay_max/restore_delay/fault_port_id/fault_mode`；服务端复算并启动异步演练，立即返回 `{ok,run_id,phase}` |
-| POST | `/api/reset` | 取消在途任务、全部端口恢复初始供电，返回重置后快照 |
+| POST | `/api/execute` | 入参在 validate 基础上增加 `delay_min/delay_max/restore_delay/fault_port_id/fault_mode`；服务端复算并启动异步演练，立即返回 `{ok,run_id,phase}`；成功断电/回滚复电同步写入供电变化台账 |
+| POST | `/api/reset` | 取消在途任务、全部端口恢复初始供电；对实际断电端口补记 `reset_restore` 复电变化（台账不清空，旧轮次可查），返回重置后快照 |
+| GET | `/api/power/events` | 供电变化台账：留存的全机 `off/on` 翻转（含序号、端口、时刻、来源、轮次 id）+ 额度/累计淘汰/启动基线统计 |
+| POST | `/api/power/cap` | 入参 `{cap:1~64}`，调整全机供电变化保留额度（默认 64）；调小立即淘汰最旧记录，返回最新台账统计；越界返回 422 |
+| POST | `/api/offline-review` | 入参 `{port_id, alarm_start, alarm_end, grace_s}`；按实际供电记录把告警窗口切成三类区间，返回 `segments/totals/suggestion/warnings` 及判定所用留存变化与宽限区间；端口不存在/窗口颠倒返回 400 `REVIEW_INVALID`，时刻或宽限非法返回 422 |
+
+### 掉线复盘与供电变化台账
+
+**台账记账口径**（只记实际供电翻转，全机共享一条有界列表）：
+
+| 触发动作 | 是否记账 | 记录 |
+| --- | --- | --- |
+| 断电指令在途（`shutting`） | 否 | 实际尚未断电 |
+| 断电确认落定（`off`） | 是 | `off` / 来源 `shutdown` |
+| 断电失败（`error`，超时或被拒） | 否 | 指令未生效，**实际仍有电** |
+| 回滚恢复在途（`restoring`） | 否 | 实际仍断电，等待复电 |
+| 回滚复电落定（`powered`） | 是 | `on` / 来源 `rollback_restore` |
+| 演练重置（取消在途 + 归一化） | 仅实际断电端口 | `on` / 来源 `reset_restore` |
+
+- **额度**：默认 64 条、可调 1~64。未满留全；满后每来一条新变化挤掉最旧一条，全局序号单调、淘汰不改序号。
+  调小额度会立即按新额度淘汰。被淘汰过的端口登记在 `evicted_port_ids`，其无留存依据的时段复盘判缺证。
+- **启动基线**：服务启动时样例设备视为已启动且稳定供电（`started_at`）。启动之前无任何依据→缺证；
+  启动后到该端口首个变化之间按稳定供电处理，不赠送启动宽限。
+
+**复盘三分类**（窗口按半开区间 `[start,end)` 切分，切点=窗口两端 + 窗口内变化时刻 + 宽限截止 + 启动基线）：
+
+1. **断电或启动等待 `power_off`**
+   - `power_cut`：最近留存变化是断电，实际无 PoE 输出；
+   - `boot_wait`：落在某次确认复电后的启动宽限 `[on, on+grace)` 内。宽限期内再次断电，
+     该次等待在断电时刻提前截断（截止前仍算启动等待），剩余宽限作废、从下一次复电重新起算。
+2. **稳定供电仍离线 `powered_on`**：越过启动宽限后仍有稳定供电——供电侧可排除，建议转查网络链路/设备本身。
+   - `stable_powered`（有复电变化且已过宽限）、`baseline_powered`（启动基线后无任何变化）。
+3. **缺证 `no_evidence`**：`before_start`（早于服务启动）或 `evicted`（历史变化被额度淘汰、无留存）。
+
+告警开始前的供电/复电时刻同样纳入判断（复盘读取该端口全部留存事件，不限于窗口内）。
+每次复盘只读、不改台账，演练照常进行；同一时点重复复盘结果一致。响应含每段时长与三类累计秒数、
+值班建议、警告，以及判定所用的该端口留存变化与启动宽限区间，便于人工核对。
 
 ### 样例台账（协商功率，合计 82.25W）
 
@@ -153,28 +202,30 @@ idle ──execute(校验通过)──▶ executing ──全部成功──▶ 
 ## 六、实测结果（交付前已执行）
 
 测试环境：Linux 7.0（x86_64），Python 3.11.2 独立 venv，FastAPI 0.165.0 / Uvicorn 0.55.0 /
-Pydantic 2.14.4 / pytest 9.2.0 / httpx 0.29.0；Node v22.23.4 + jsdom 24.1.3。
+Pydantic 2.14.4 / pytest 9.2.0 / httpx 0.29.0；Node v22.23.4 + jsdom 24.x。
 
 1. **静态检查**：`python -m compileall app tests scripts` 通过；`node --check app/static/app.js` 通过；
-   `docker-compose.yml` 经 PyYAML 解析结构正确（服务 `poe-psu-drill`）。
-2. **pytest 单元/状态机测试**：`python -m pytest tests/ -q` → **12 passed**
-   （健康检查/首页资源、台账与 82.25W 合计、关键端口拒绝且无状态变更、超预算数字 51.15>40、
-   可行方案 64.25≤75/余量 10.75、未知端口/空选择/关键端口 HTTP 400、延迟区间 422、
-   成功路径 ready_remove 与实际负载 64.25W、ready 后重复执行 409、长延迟执行中并发 409、
-   超时故障回滚后三端口全 powered 且重试成功、`rejected` 故障模式回滚）。
+   `docker-compose.yml` 经 PyYAML 解析结构正确（服务 `poe-psu-drill`）；`/openapi.json` 注册 9 个 API 路径。
+2. **pytest 单元/状态机测试**：`python -m pytest tests/ -q` → **27 passed**
+   （原 12 项演练规则/状态机 + 新增 15 项台账与复盘：实际 off/on 记账、失败端口不记账、重置复电与
+   在途取消不记账、三分类切分、宽限期内再断电重算、启动前/淘汰缺证、告警前供电纳入、同点重复复盘一致、
+   HTTP 400/422、额度淘汰保留最新 N 条、端到端淘汰后缺证等）。
 3. **Live HTTP 端到端自测**：以与 Dockerfile 相同的命令启动 uvicorn（`--host 0.0.0.0 --port 8000`），
-   运行 `python scripts/selftest.py http://127.0.0.1:8000` → **32 通过 / 0 失败**，
-   完整输出留存于 [`docs/selftest-run.txt`](docs/selftest-run.txt)。覆盖页面 HTML/静态资源、
-   全部核算分支、成功→可拆、409 锁、故障→回滚→恢复后重试、两种故障类型、重置。
-   自测中发现并修复了一个真实缺陷：回滚收尾时失败端口仍停留 `error` 态，已改为归一化 `powered`
-   （失败事实保留在 run/log），修复后全部测试转绿。
-4. **前端运行时冒烟（jsdom 真实加载 index.html + app.js 并点击场景）**：**20 项断言全部通过、
-   无未捕获异常/console.error**。验证了 10 行勾选表与 10 张状态卡渲染、下拉 11 项、
-   本地核算 82.25W、成功场景徽标变「可以拆卸电源」且 Gi1/0/3 卡片 `st-off`、ready 时执行按钮禁用、
-   重置回空闲且全供电、故障场景后 10 张卡片全部「供电中」、日志含「整体回滚/回滚完成」、
-   横幅重试按钮可再走一轮执行→回滚链路且日志新增事件。
-5. **服务日志**：整个测试过程 uvicorn 输出无 Traceback、无 500（400/409 为预期业务响应）；
-   `/docs` 与 `/openapi.json` 均 200，6 个 API 路径全部注册。
+   运行 `python scripts/selftest.py http://127.0.0.1:8000` → **54 通过 / 0 失败（同一服务连跑 3 次均通过，已做幂等）**，
+   完整输出留存于 [`docs/selftest-run.txt`](docs/selftest-run.txt)。在原 32 项基础上新增覆盖：
+   失败端口台账无变化/成功端口 off→on、两轮反复断复电台账累积与 `reset_restore` 来源、
+   复盘三类区间与宽限子类、告警开始前供电时刻纳入判断、区间时长加总等于窗口、复盘参数 400/422、
+   额度调小到 3 后挤掉最旧、淘汰计数与受影响端口、淘汰区间复盘为缺证、额度恢复 64。
+   自测对单例台账的跨运行残留做增量断言，同一长驻服务连跑 3 次均 54/0。
+4. **前端运行时冒烟（jsdom 真实加载 index.html + app.js，mock fetch 并点击控件）**：**31 项断言全部通过、
+   无未捕获异常/console.error**。验证了原 10 行勾选表/10 张状态卡/11 项下拉/本地核算 82.25W 未被破坏，
+   以及复盘卡片端口下拉与默认值、台账元信息与事件渲染、非法时刻前端报错、复盘 POST 与三类区间/统计 pill/
+   值班建议/标准时刻回填/淘汰警告/判定明细、快捷填充、额度调整联动。
+5. **真实 HTTP 复盘演示**：对同一告警窗口（跨越服务启动基线、多次断复电、宽限后稳定供电）实测同时切出
+   `no_evidence(before_start/evicted)`、`power_off(power_cut/boot_wait)`、`powered_on(stable_powered)`，
+   三类累计秒数相加等于窗口长度，警告与值班建议正确。
+6. **服务日志**：整个测试过程 uvicorn 输出无 Traceback、无 500（400/409/422 为预期业务响应）；
+   `/docs` 与 `/openapi.json` 均 200，9 个 API 路径全部注册。
 
 复跑命令：
 
@@ -199,9 +250,12 @@ Pydantic 2.14.4 / pytest 9.2.0 / httpx 0.29.0；Node v22.23.4 + jsdom 24.1.3。
    未做持久化、多副本共享与用户鉴权/操作审计。定位为内网教学/演练工具。
 3. 交换机为**仿真模型**：延迟是随机计时、失败由页面显式注入，未对接真实交换机的
    SNMP/SSH/Netconf，也没有随机故障概率与真实 PoE 功率读取；协商功率为内置样例台账。
-4. 前端已通过 jsdom 级交互与控制台错误检查，但**未做真实浏览器（Chrome/Firefox）截图与
+   供电变化台账与掉线复盘同样基于仿真事件，重启进程即回到「启动基线」，重启前的历史不可查（判缺证）。
+4. 掉线复盘的时刻按**服务端本地时区**解析字符串；窗口结束晚于当前时间时，末端按当前已知记录判定，
+   不会预测未来供电。复盘一次只针对一个端口的一次告警窗口。
+5. 前端已通过 jsdom 级交互与控制台错误检查，但**未做真实浏览器（Chrome/Firefox）截图与
    跨浏览器/移动端真机验证**；CSS 已做响应式断点（1080px / 560px）。
-5. 按仓库约定，**未自动创建 git commit**；全部交付文件目前为工作区未跟踪/未提交状态，
+6. 按仓库约定，**未自动创建 git commit**；全部交付文件目前为工作区未跟踪/未提交状态，
    如需提交可告知，我会按规范在分支上提交并附 Co-Authored-By 行。
 
 ## 八、验收建议路径（人工）
@@ -209,4 +263,8 @@ Pydantic 2.14.4 / pytest 9.2.0 / httpx 0.29.0；Node v22.23.4 + jsdom 24.1.3。
 `docker compose up --build` → 打开页面 → 点「🚫 选中门禁退回」看红色退回且状态不变 →
 点「📉 超预算退回」看核算差额 → 点「✅ 成功路径」看逐口断电与绿色「可以拆卸 PSU1」→
 重置 → 点「⚠️ 失败回滚重试」观察失败端口、陆续断电、全量恢复与重试解锁 →
-把故障注入改「无故障」后再执行一次成功路径。
+把故障注入改「无故障」后再执行一次成功路径 →
+展开「🔎 掉线复盘」：执行一两轮断电/重置后，选端口、点「取该端口最近一次断电窗口」、
+填启动宽限（如 10 秒）后「执行掉线复盘」，观察三类区间与值班建议 →
+把「供电变化额度」调到 3 并继续断/复电几轮，看台账只留最新 3 条、出现淘汰告警，
+再对较早时段复盘看到「缺证」，最后把额度恢复 64。

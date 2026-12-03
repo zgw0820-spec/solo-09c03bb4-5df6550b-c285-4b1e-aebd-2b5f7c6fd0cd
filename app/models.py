@@ -34,3 +34,55 @@ class ExecuteIn(ValidateIn):
         if self.delay_max < self.delay_min:
             raise ValueError("断电延迟上限不能小于下限")
         return self
+
+
+class PowerCapIn(BaseModel):
+    """全机供电变化台账额度调整入参（1~64，默认 64，可调小演示淘汰）。"""
+
+    cap: int = Field(..., ge=1, le=64, description="全机最多保留的供电变化条数")
+
+
+class OfflineReviewIn(BaseModel):
+    """掉线复盘入参：端口 + 一次离线告警的起止时刻 + 启动宽限秒数。
+
+    时刻支持秒级 Unix 时间戳（数值）或 ``YYYY-MM-DD HH:MM:SS[.fff]`` 字符串，
+    按服务端本地时区解析。
+    """
+
+    port_id: str = Field(..., min_length=1, description="发生离线告警的端口 ID")
+    alarm_start: float | str = Field(..., description="离线告警开始时刻（时间戳或本地时间字符串）")
+    alarm_end: float | str = Field(..., description="离线告警结束时刻（时间戳或本地时间字符串）")
+    grace_s: float = Field(..., ge=0, le=3600, description="设备启动宽限秒数，从确认复电起算")
+
+    @field_validator("port_id")
+    @classmethod
+    def _normalize_port_id(cls, value: str) -> str:
+        return str(value).strip()
+
+    @field_validator("alarm_start", "alarm_end")
+    @classmethod
+    def _coerce_time(cls, value):
+        return _parse_time_value(value)
+
+
+def _parse_time_value(value) -> float:
+    """把数值时间戳或本地时间字符串统一转成 Unix 秒。"""
+    import time as _time
+
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).strip()
+    if not text:
+        raise ValueError("时刻不能为空")
+    # 纯数字字符串按时间戳处理。
+    try:
+        return float(text)
+    except ValueError:
+        pass
+    for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S.%f",
+                "%Y-%m-%dT%H:%M:%S", "%Y/%m/%d %H:%M:%S", "%m-%d %H:%M:%S"):
+        try:
+            return _time.mktime(_time.strptime(text, fmt))
+        except ValueError:
+            continue
+    raise ValueError(f"无法解析时刻：{value!r}，请用 'YYYY-MM-DD HH:MM:SS' 或 Unix 时间戳")

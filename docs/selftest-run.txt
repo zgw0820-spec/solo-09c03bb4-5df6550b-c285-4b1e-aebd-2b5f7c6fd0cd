@@ -1,4 +1,4 @@
-== PoE 换电源演练台自测  target=http://127.0.0.1:8000  time=2026-12-03 01:23:45 ==
+== PoE 换电源演练台自测  target=http://127.0.0.1:8000  time=2026-12-03 11:04:20 ==
 [PASS] 健康检查 /api/health
 [PASS] GET / 返回 200 — status=200
 [PASS] 首页含关键中文文案 — 标题/预算/门禁/按钮/部署说明
@@ -22,14 +22,36 @@
 [PASS] 故障演练已启动 — status=200
 [PASS] 断电进行中再次执行被 409 锁定 — status=409
 [PASS] 失败后到达 restored（回滚完成）
-[PASS] 记录了 Gi1/0/5 超时失败 — [{'port_id': 'Gi1/0/5', 'name': '办公区无线 AP', 'mode': 'timeout', 'detail': '断电确认超时无响应（模拟失败）', 'at': 1796261025.3675563}]
+[PASS] 记录了 Gi1/0/5 超时失败 — [{'port_id': 'Gi1/0/5', 'name': '办公区无线 AP', 'mode': 'timeout', 'detail': '断电确认超时无响应（模拟失败）', 'at': 1796295860.815187}]
 [PASS] 回滚后 Gi1/0/3 实际供电 — status=powered msg=供电正常（回滚恢复完成）
 [PASS] 回滚后 Gi1/0/4 实际供电 — status=powered msg=供电正常（回滚恢复完成）
 [PASS] 回滚后 Gi1/0/5 实际供电 — status=powered msg=断电未生效，回滚后确认供电正常
 [PASS] 回滚后实际负载回到 82.25W — active=82.25
 [PASS] 日志包含整体回滚与恢复完成
 [PASS] 恢复后重试请求被接受 — status=200
-[PASS] 重试走通：三端口全部 off 并到达 ready_remove — ['Gi1/0/4', 'Gi1/0/5', 'Gi1/0/3']
+[PASS] 重试走通：三端口全部 off 并到达 ready_remove — ['Gi1/0/5', 'Gi1/0/3', 'Gi1/0/4']
 [PASS] 指令被拒型失败同样触发回滚恢复
+[PASS] 台账用例基线已记录
+[PASS] 回滚后成功端口台账为 off->on — {'Gi1/0/3': ['off', 'on'], 'Gi1/0/4': ['off', 'on']}
+[PASS] 失败端口 Gi1/0/5 实际未断电、台账无变化 — {'Gi1/0/3': ['off', 'on'], 'Gi1/0/4': ['off', 'on']}
+[PASS] 两轮反复断复电后 Gi1/0/3 新增 off/on 各两条 — [(355, 'off', 'shutdown'), (356, 'on', 'reset_restore'), (357, 'off', 'shutdown'), (358, 'on', 'reset_restore')]
+[PASS] 重置复电来源标记为 reset_restore
+[PASS] 全局序号单调、额度 64、本段操作未新增淘汰 — retained=25 dropped=333 base=333
+[PASS] 复盘请求 200 且返回三类统计字段
+[PASS] 复盘含断电/启动等待与稳定供电仍离线两类 — [('power_off', 'boot_wait'), ('powered_on', 'stable_powered'), ('power_off', 'power_cut'), ('power_off', 'boot_wait'), ('power_off', 'power_cut'), ('power_off', 'boot_wait'), ('power_off', 'power_cut'), ('power_off', 'boot_wait'), ('power_off', 'power_cut'), ('power_off', 'boot_wait'), ('power_off', 'power_cut'), ('power_off', 'boot_wait'), ('power_off', 'power_cut'), ('power_off', 'boot_wait'), ('power_off', 'power_cut'), ('power_off', 'boot_wait'), ('powered_on', 'stable_powered')]
+[PASS] 复电后存在 boot_wait 宽限区间，宽限后转 stable_powered — ['boot_wait', 'stable_powered', 'power_cut', 'boot_wait', 'power_cut', 'boot_wait', 'power_cut', 'boot_wait', 'power_cut', 'boot_wait', 'power_cut', 'boot_wait', 'power_cut', 'boot_wait', 'power_cut', 'boot_wait', 'stable_powered']
+[PASS] 告警前的供电时刻纳入判断（首段即可给出供电侧结论） — [('boot_wait', '2026-12-03 11:04:16.493'), ('stable_powered', '2026-12-03 11:04:17.506')]
+[PASS] 区间时长加总等于告警窗口长度
+[PASS] 值班建议包含转查网络/设备提示
+[PASS] 未知端口复盘返回 400 REVIEW_INVALID
+[PASS] 窗口颠倒返回 400 REVIEW_INVALID
+[PASS] 非法时刻字符串返回 422 — status=422
+[PASS] 额度可调小到 3
+[PASS] 额度 0 被拒绝（422）
+[PASS] 额度 3 下台账始终只保留最新 3 条 — retained=3
+[PASS] 满额后新变化挤掉最旧、累计淘汰持续增加 — retained=3 dropped=361
+[PASS] 被淘汰端口已登记 — ['Gi1/0/3', 'Gi1/0/4', 'Gi1/0/5', 'Gi1/0/7']
+[PASS] 淘汰且无留存依据的时段复盘为缺证 — [('no_evidence', 'evicted')]
+[PASS] 额度可恢复到 64
 
-== 自测结果：32 通过 / 0 失败 ==
+== 自测结果：54 通过 / 0 失败 ==

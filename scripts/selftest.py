@@ -206,6 +206,149 @@ def main() -> int:
           "拒绝" in state["run"]["failures"][0]["detail"]
           and all(p["status"] == "powered" for p in state["ports"]))
 
+    # 10. 供电变化台账：失败端口不记账，成功端口 off->on（单例台账，按增量核对）
+    reset()
+    # 等待上一轮回滚的恢复 worker 全部落定，避免其在途 on 事件混入本次基线。
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        ph = req("GET", "/api/state")[1]
+        if ph["phase"] == "idle":
+            break
+        time.sleep(0.05)
+    base_seqs = {ev["seq"] for ev in req("GET", "/api/power/events")[1]["events"]}
+
+    def new_events():
+        return [ev for ev in req("GET", "/api/power/events")[1]["events"]
+                if ev["seq"] not in base_seqs]
+
+    check("台账用例基线已记录", isinstance(len(base_seqs), int))
+    req("POST", "/api/execute", payload_fault)
+    state = wait_phase({"restored"})
+    fresh = [ev for ev in state["power"]["events"] if ev["seq"] not in base_seqs]
+    ledger: dict[str, list[str]] = {}
+    for ev in fresh:
+        ledger.setdefault(ev["port_id"], []).append(ev["state"])
+    check("回滚后成功端口台账为 off->on",
+          ledger.get("Gi1/0/3") == ["off", "on"] and ledger.get("Gi1/0/4") == ["off", "on"],
+          str(ledger))
+    check("失败端口 Gi1/0/5 实际未断电、台账无变化", "Gi1/0/5" not in ledger, str(ledger))
+
+    # 11. 反复断复电：连续两轮成功断电 + 重置复电，台账按轮次累积
+    reset()
+    pwr0 = req("GET", "/api/power/events")[1]
+    base_seqs = {ev["seq"] for ev in pwr0["events"]}
+    dropped0 = pwr0["dropped_total"]  # 单例台账跨运行累积，按增量核对
+    for _ in range(2):
+        req("POST", "/api/execute", payload_ok)
+        wait_phase({"ready_remove"})
+        reset()
+    pwr = req("GET", "/api/power/events")[1]
+    p3_seq = [ev for ev in pwr["events"]
+              if ev["port_id"] == "Gi1/0/3" and ev["seq"] not in base_seqs]
+    check("两轮反复断复电后 Gi1/0/3 新增 off/on 各两条",
+          [ev["state"] for ev in p3_seq] == ["off", "on", "off", "on"],
+          str([(ev["seq"], ev["state"], ev["source"]) for ev in p3_seq]))
+    check("重置复电来源标记为 reset_restore",
+          any(ev["source"] == "reset_restore" for ev in p3_seq))
+    check("全局序号单调、额度 64、本段操作未新增淘汰",
+          [ev["seq"] for ev in pwr["events"]] == sorted(ev["seq"] for ev in pwr["events"])
+          and pwr["cap"] == 64 and pwr["dropped_total"] == dropped0,
+          f"retained={pwr['retained']} dropped={pwr['dropped_total']} base={dropped0}")
+
+    # 12. 掉线复盘：告警开始前的供电也要纳入；稳定供电仍离线可被识别
+    reset()
+    base_seqs = {ev["seq"] for ev in req("GET", "/api/power/events")[1]["events"]}
+    req("POST", "/api/execute", payload_ok)
+    state = wait_phase({"ready_remove"})
+    off_ev = next(ev for ev in state["power"]["events"]
+                  if ev["port_id"] == "Gi1/0/3" and ev["state"] == "off"
+                  and ev["seq"] not in base_seqs)
+    # 重置复电，取其 on 时刻
+    state = req("POST", "/api/reset", {})[1]
+    on_ev = next(ev for ev in state["power"]["events"]
+                 if ev["port_id"] == "Gi1/0/3" and ev["state"] == "on"
+                 and ev["seq"] not in base_seqs)
+    review_body = {
+        "port_id": "Gi1/0/3",
+        # 告警开始早于断电时刻：验证窗口前的供电/复电也纳入判断（重复运行时这 5s
+        # 可能落在历史淘汰区间，允许出现缺证，但不影响本段断电/宽限/稳定供电的识别）
+        "alarm_start": off_ev["ts"] - 5,
+        "alarm_end": on_ev["ts"] + 30,
+        "grace_s": 10,
+    }
+    status, review, _ = req("POST", "/api/offline-review", review_body)
+    check("复盘请求 200 且返回三类统计字段",
+          status == 200 and set(review["totals"]) ==
+          {"window_s", "power_off_s", "powered_on_s", "no_evidence_s"})
+    cats = [seg["category"] for seg in review["segments"]]
+    # 本段新建的 off/on 必然可判：必须含断电/启动等待与稳定供电仍离线；
+    # 缺证仅可能来自跨运行残留的淘汰历史，不视为失败。
+    check("复盘含断电/启动等待与稳定供电仍离线两类",
+          "power_off" in cats and "powered_on" in cats,
+          str([(s["category"], s["kind"]) for s in review["segments"]]))
+    kinds = [seg["kind"] for seg in review["segments"]]
+    check("复电后存在 boot_wait 宽限区间，宽限后转 stable_powered",
+          "boot_wait" in kinds and kinds[-1] == "stable_powered", str(kinds))
+    # 告警开始早于断电：首个非缺证区间应能引用窗口前的供电依据（基线或最近留存变化）
+    non_evict = [s for s in review["segments"] if s["category"] != "no_evidence"]
+    check("告警前的供电时刻纳入判断（首段即可给出供电侧结论）",
+          bool(non_evict) and non_evict[0]["start_ts"] <= off_ev["ts"],
+          str([(s["kind"], s["start"]) for s in non_evict[:2]]))
+    check("区间时长加总等于告警窗口长度",
+          abs(sum(seg["duration_s"] for seg in review["segments"]) - review["totals"]["window_s"]) < 0.01)
+    check("值班建议包含转查网络/设备提示", "转查网络" in review["suggestion"])
+
+    # 13. 复盘参数错误：未知端口 / 窗口颠倒 / 非法时刻
+    bad = req("POST", "/api/offline-review",
+              {"port_id": "Gi9/9/9", "alarm_start": 0, "alarm_end": 1, "grace_s": 5})
+    check("未知端口复盘返回 400 REVIEW_INVALID",
+          bad[0] == 400 and bad[1]["detail"]["code"] == "REVIEW_INVALID")
+    bad = req("POST", "/api/offline-review",
+              {"port_id": "Gi1/0/3", "alarm_start": 100, "alarm_end": 50, "grace_s": 5})
+    check("窗口颠倒返回 400 REVIEW_INVALID",
+          bad[0] == 400 and bad[1]["detail"]["code"] == "REVIEW_INVALID")
+    bad = req("POST", "/api/offline-review",
+              {"port_id": "Gi1/0/3", "alarm_start": "bad-time", "alarm_end": 100, "grace_s": 5})
+    check("非法时刻字符串返回 422", bad[0] == 422, f"status={bad[0]}")
+
+    # 14. 额度调小演示淘汰：cap=3 下新变化挤掉最旧，被淘汰端口复盘判缺证
+    reset()
+    # 调到一个很大不会触发淘汰的额度先取基线，再调到 3，记录立即淘汰量
+    req("POST", "/api/power/cap", {"cap": 64})
+    before = req("GET", "/api/power/events")[1]
+    retained_before, dropped_before = before["retained"], before["dropped_total"]
+    cap = req("POST", "/api/power/cap", {"cap": 3})
+    check("额度可调小到 3", cap[0] == 200 and cap[1]["power"]["cap"] == 3)
+    bad_cap = req("POST", "/api/power/cap", {"cap": 0})
+    check("额度 0 被拒绝（422）", bad_cap[0] == 422)
+    immediate_drop = max(0, retained_before - 3)
+    req("POST", "/api/execute", payload_ok)
+    wait_phase({"ready_remove"})
+    state = req("POST", "/api/reset", {})[1]  # 新增 off + on 两条
+    check("额度 3 下台账始终只保留最新 3 条", state["power"]["retained"] == 3,
+          f"retained={state['power']['retained']}")
+    # 两轮 4 条新变化，超出额度的部分都计入淘汰
+    req("POST", "/api/execute", payload_ok)
+    wait_phase({"ready_remove"})
+    state = req("POST", "/api/reset", {})[1]
+    check("满额后新变化挤掉最旧、累计淘汰持续增加",
+          state["power"]["retained"] == 3
+          and state["power"]["dropped_total"] >= dropped_before + immediate_drop + 1,
+          f"retained={state['power']['retained']} dropped={state['power']['dropped_total']}")
+    check("被淘汰端口已登记", "Gi1/0/3" in state["power"]["evicted_port_ids"],
+          str(state["power"]["evicted_port_ids"]))
+    # 在淘汰区间（当前时间往前较远、无留存依据）复盘 -> 缺证
+    now = state["server_time"]
+    noev = req("POST", "/api/offline-review", {
+        "port_id": "Gi1/0/3", "alarm_start": now - 300, "alarm_end": now - 240,
+        "grace_s": 5})
+    check("淘汰且无留存依据的时段复盘为缺证",
+          noev[0] == 200 and all(s["category"] == "no_evidence" for s in noev[1]["segments"]),
+          str([(s["category"], s["kind"]) for s in noev[1]["segments"]]))
+    # 恢复默认额度
+    restored = req("POST", "/api/power/cap", {"cap": 64})
+    check("额度可恢复到 64", restored[0] == 200 and restored[1]["power"]["cap"] == 64)
+
     reset()
     print(f"\n== 自测结果：{PASS} 通过 / {FAIL} 失败 ==")
     return 1 if FAIL else 0

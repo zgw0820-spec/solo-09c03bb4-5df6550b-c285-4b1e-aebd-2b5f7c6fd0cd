@@ -291,6 +291,85 @@ input:disabled, select:disabled { background: #f1f4f9; color: var(--ink-3); curs
 .log-line.lv-warn .log-level { color: #fbbf24; } .log-line.lv-warn .log-msg { color: #fde6b0; }
 .log-line.lv-error .log-level { color: #f87171; } .log-line.lv-error .log-msg { color: #fecaca; }
 
+/* ---------------- 掉线复盘 ---------------- */
+.review-card .review-form { margin-top: 10px; }
+.review-quick { margin-bottom: 0; }
+.review-cap-ctrl {
+  display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--ink-2);
+}
+.review-cap-ctrl input { width: 78px; padding: 6px 8px; font-family: var(--mono); }
+.cap-meta {
+  display: flex; flex-wrap: wrap; gap: 8px 16px; margin: 10px 0 4px;
+  font-size: 12px; color: var(--ink-3); font-family: var(--mono);
+}
+.cap-meta .cap-warn { color: var(--err); }
+.tag.tag-cut { background: var(--warn-soft); color: var(--warn); border: 1px solid #f0d29a; }
+.tag.tag-on { background: var(--ok-soft); color: var(--ok); border: 1px solid #b6e3c6; }
+.tag.tag-noev { background: var(--off-soft); color: var(--off); border: 1px solid var(--line); }
+
+.review-result:empty { display: none; }
+.review-result { margin-top: 14px; display: flex; flex-direction: column; gap: 10px; }
+.rv-head h4 { margin: 0 0 8px; font-size: 14.5px; }
+.rv-totals { display: flex; flex-wrap: wrap; gap: 8px; }
+.rv-pill {
+  font-size: 12px; font-weight: 600; padding: 6px 12px; border-radius: 999px;
+  background: #f4f7fc; border: 1px solid var(--line); color: var(--ink-2);
+}
+.rv-pill b { font-family: var(--mono); color: var(--ink); }
+.rv-pill.rv-cut { background: var(--warn-soft); border-color: #f0d29a; }
+.rv-pill.rv-cut b { color: var(--warn); }
+.rv-pill.rv-on { background: var(--ok-soft); border-color: #b6e3c6; }
+.rv-pill.rv-on b { color: var(--ok); }
+.rv-pill.rv-noev { background: var(--off-soft); }
+.rv-pill.rv-noev b { color: var(--off); }
+
+.rv-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.rv-table th {
+  text-align: left; color: var(--ink-3); font-weight: 700; padding: 7px 8px;
+  border-bottom: 1.5px solid var(--line); white-space: nowrap;
+}
+.rv-table td { padding: 9px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+.rv-row.rv-cut { background: rgba(199, 122, 8, .055); }
+.rv-row.rv-on { background: rgba(21, 154, 82, .055); }
+.rv-row.rv-noev { background: var(--off-soft); }
+.rv-dot { font-weight: 800; }
+.rv-cut .rv-dot { color: var(--warn); }
+.rv-on .rv-dot { color: var(--ok); }
+.rv-noev .rv-dot { color: var(--off); }
+.rv-kind { white-space: nowrap; color: var(--ink-2); font-weight: 600; }
+.rv-dur { text-align: right; white-space: nowrap; font-weight: 700; }
+.rv-reason { color: var(--ink-2); min-width: 220px; }
+.mono { font-family: var(--mono); font-size: 11.5px; white-space: nowrap; }
+.rv-warnings { margin: 4px 0 0; padding-left: 20px; color: var(--warn); font-size: 12.5px; }
+.rv-suggestion {
+  margin: 0; padding: 11px 14px; border-radius: 10px; font-size: 13px;
+  background: var(--primary-soft); border: 1px solid #cdddf7; color: var(--primary-dark);
+}
+.rv-detail summary, .power-events-details summary {
+  cursor: pointer; font-weight: 700; font-size: 12.5px; color: var(--ink-2);
+}
+.rv-raw { margin-top: 8px; display: flex; flex-direction: column; gap: 4px; }
+
+.power-event-box {
+  margin-top: 10px; max-height: 260px; overflow-y: auto; border: 1px solid var(--line);
+  border-radius: 10px; padding: 8px 10px; background: #f8fafd;
+  display: flex; flex-direction: column; gap: 4px;
+}
+.pe-line {
+  display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
+  font-family: var(--mono); font-size: 11.5px; padding: 4px 6px; border-radius: 7px;
+}
+.pe-line.pe-off { background: var(--off-soft); }
+.pe-line.pe-on { background: var(--ok-soft); }
+.pe-seq { color: var(--ink-3); font-weight: 700; }
+.pe-state { font-weight: 800; min-width: 64px; }
+.pe-off .pe-state { color: var(--off); }
+.pe-on .pe-state { color: var(--ok); }
+.pe-port { color: var(--primary-dark); font-weight: 700; }
+.pe-time { color: var(--ink-2); }
+.pe-src, .pe-run { color: var(--ink-3); }
+.pe-empty { font-size: 12.5px; color: var(--ink-3); margin: 4px 0; }
+
 /* ---------------- 规则 / 页脚 ---------------- */
 .rules-card summary { cursor: pointer; font-weight: 700; font-size: 15px; }
 .rules { margin: 12px 0 0; padding-left: 22px; color: var(--ink-2); font-size: 13px; }
